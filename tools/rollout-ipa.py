@@ -23,13 +23,17 @@ LOG = logging.getLogger(__name__)
 
 SAFE_STATES = {"available", "manageable"}
 
+# builds from any other branch are dev/test, so only roll out ones from this branch
+PRODUCTIVE_BRANCH = os.environ.get("PRODUCTIVE_BRANCH", "stable/2025.2")
+
 
 def find_latest_ipa_images():
     """Find the newest ipa-ubuntu-noble kernel+ramdisk pair in Glance.
 
-    Picks the build with the highest build number. Newer images carry that as an
-    image property; older ones don't, so for those we read the number off the end
-    of the image name.
+    Only looks at builds from the productive branch, so dev/test builds from other
+    branches are skipped. Among those, picks the highest build number. Newer images
+    carry the build number as a property; older ones don't, so for those we read it
+    off the end of the image name.
     Returns (kernel_id, ramdisk_id, buildnumber), or (None, None, None) if no pair is found.
     """
     result = subprocess.run(
@@ -55,6 +59,10 @@ def find_latest_ipa_images():
             continue
 
         props = info.get("properties") or {}
+        # skip dev/test builds from other branches; older images have no branch tag, so let those through
+        branch = props.get("git_branch")
+        if branch and branch != PRODUCTIVE_BRANCH:
+            continue
         bn = props.get("buildnumber")
         if not bn:
             m = re.search(r"-(\d+)$", name)
