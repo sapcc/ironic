@@ -122,14 +122,31 @@ class SwiftTestCase(base.TestCase):
         connection.create_object.assert_called_once_with(
             'container', 'object', data='some-data')
 
-    @mock.patch.object(keystone, 'get_auth', autospec=True)
-    @mock.patch.object(keystone, 'get_endpoint', autospec=True)
-    def test_get_temp_url(self, get_endpoint_mock, get_auth_mock,
-                          connection_mock, session_mock):
+    def test_get_object(self, connection_mock, session_mock):
         swiftapi = swift.SwiftAPI()
         connection = connection_mock.return_value
-        get_endpoint_mock.return_value = 'http://example.com/v1/AUTH_tenant_id'
+        connection.get_object.return_value = ({'headers': 'value'},
+                                              'some-data')
+        obj = swiftapi.get_object('object', 'container')
+        connection.get_object.assert_called_once_with(
+            container='container', obj='object')
+        self.assertEqual('some-data', obj)
+
+    def test_get_object_fails(self, connection_mock, session_mock):
+        swiftapi = swift.SwiftAPI()
+        connection = connection_mock.return_value
+        connection.get_object.side_effect = self.swift_exception
+        self.assertRaises(exception.SwiftOperationError,
+                          swiftapi.get_object, 'object', 'container')
+        connection.get_object.assert_called_once_with(
+            container='container', obj='object')
+
+    def test_get_temp_url(self, connection_mock, session_mock):
+        swiftapi = swift.SwiftAPI()
+        connection = connection_mock.return_value
         object_store = connection.object_store
+        object_store.get_endpoint.return_value = \
+            'http://example.com/v1/AUTH_tenant_id'
         object_store.get_temp_url_key.return_value = 'secretkey'
 
         object_store.generate_temp_url.return_value = \
