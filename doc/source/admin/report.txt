@@ -616,7 +616,6 @@ swift:
   certfile = None
   insecure = False
   keyfile = None
-  swift_max_retries = 2
   timeout = None
 
 virtualbox:

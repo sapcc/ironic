@@ -17,12 +17,10 @@
 from base64 import urlsafe_b64encode
 from functools import lru_cache
 from os import urandom
-from http import client as http_client
 from urllib import parse as urlparse
 
 import openstack
 from openstack.connection import exceptions as openstack_exc
-from oslo_log import log
 
 from ironic.common import exception
 from ironic.common.i18n import _
@@ -50,47 +48,19 @@ class SwiftAPI(object):
         """
         container_project_id = session_args.pop('container_project_id', None)
         session = get_swift_session(**session_args)
-        preauthurl = keystone.get_service_url(session,
-                                              service_type=CONF.swift.service_type)
-        session_project_id = session.get_project_id()
+        self.connection = openstack.connection.Connection(
+            session=session, oslo_conf=CONF)
 
-        if container_project_id and preauthurl.endswith(session_project_id):
-            preauthurl = preauthurl.replace(session_project_id,
+        if container_project_id:
+            # For multi-tenant glance the image lives in another
+            # project, so point the object store at that project.
+            endpoint = keystone.get_service_url(
+                session, service_type=CONF.swift.service_type)
+            session_project_id = session.get_project_id()
+            if endpoint.endswith(session_project_id):
+                endpoint = endpoint.replace(session_project_id,
                                             container_project_id)
-        params = {
-            'retries': CONF.swift.swift_max_retries,
-            'preauthurl': preauthurl,
-            'preauthtoken': keystone.get_admin_auth_token(session)
-        }
-        # NOTE(pas-ha) swiftclient still (as of 3.3.0) does not use
-        # (adapter-based) SessionClient, and uses the passed in session
-        # only to resolve endpoint and get a token,
-        # but not to make further requests to Swift itself (LP 1736135).
-        # Thus we need to deconstruct back all the adapter- and
-        # session-related args as loaded by keystoneauth from config
-        # to pass them to the client explicitly.
-        # TODO(pas-ha) re-write this when swiftclient is brought on par
-        # with other OS clients re auth plugins, sessions and adapters
-        # support.
-        # TODO(pas-ha) pass the context here and use token from context
-        # with service auth
-        params['session'] = session = get_swift_session()
-        endpoint = keystone.get_endpoint('swift', session=session)
-        params['os_options'] = {'object_storage_url': endpoint}
-        # deconstruct back session-related options
-        params['timeout'] = session.timeout
-        if session.verify is False:
-            params['insecure'] = True
-        elif isinstance(session.verify, str):
-            params['cacert'] = session.verify
-        if session.cert:
-            # NOTE(pas-ha) although setting cert as path to single file
-            # with both client cert and key is supported by Session,
-            # keystoneauth loading always sets the session.cert
-            # as tuple of cert and key.
-            params['cert'], params['cert_key'] = session.cert
-
-        self.connection = swift_client.Connection(**params)
+            self.connection.object_store.endpoint_override = endpoint
 
     def create_object(self, container, obj, filename,
                       object_headers=None):
@@ -164,7 +134,8 @@ class SwiftAPI(object):
         """
         temp_url_key = self._get_temp_url_key()
 
-        parse_result = urlparse.urlparse(self.connection.url)
+        endpoint = self.connection.object_store.get_endpoint()
+        parse_result = urlparse.urlparse(endpoint)
         swift_object_path = '/'.join((parse_result.path, container, obj))
         if not temp_url_key:
             raise exception.MissingParameterValue(_(
@@ -177,22 +148,20 @@ class SwiftAPI(object):
             (parse_result.scheme, parse_result.netloc, url_path,
              None, None, None))
 
+    def generate_temp_url(self, path, timeout, method, temp_url_key):
+        """Returns the temp url for a given path."""
+        return self.connection.object_store.generate_temp_url(
+            path, timeout, method, temp_url_key=temp_url_key)
+
     def _get_temp_url_key(self):
-        try:
-            account_info = self.connection.head_account()
-        except swift_exceptions.ClientException as e:
-            operation = _("head account")
-            raise exception.SwiftOperationError(operation=operation,
-                                                error=e)
-
-        temp_url_key = account_info.get('x-account-meta-temp-url-key', None)
-
+        temp_url_key = self.connection.object_store.get_temp_url_key()
         if temp_url_key:
             return temp_url_key
 
         if CONF.swift.swift_set_temp_url_key:
-            temp_url_key = urlsafe_b64encode(urandom(30))
-            self.connection.post_account(headers={'x-account-meta-temp-url-key': temp_url_key})
+            temp_url_key = urlsafe_b64encode(urandom(30)).decode()
+            self.connection.object_store.set_account_temp_url_key(
+                temp_url_key)
             return temp_url_key
 
         operation = _("get temp-url-key")
@@ -209,7 +178,7 @@ class SwiftAPI(object):
         """
         try:
             headers, obj = self.connection.get_object(
-                object, container=container)
+                container=container, obj=object)
         except openstack_exc.OpenStackCloudException as e:
             operation = _("get object")
             raise exception.SwiftOperationError(operation=operation, error=e)
